@@ -15,23 +15,27 @@
 # ----------------------------------------------------------------------
 
 # ###########  debianizador  Makefile  ###########################
-# Version: 1.7.0
+# Version: 2.0.0
 # BUILD = "../package-name_version_architecture" given from "debianizador" app
 
-BUILD =
-PROJECT=debianizador
+BUILD = 
+SOURCE = .
+PROJECT = debianizador
 PREFIX = /usr
 BIN_PATH = /bin
+
 
 test:
 	@ echo Makefile: $(PROJECT)
 	@ echo User: $(USER)
 
-install: test
+install: test 
 ifneq ($(PREFIX),)
 	@ mkdir -p $(BUILD)$(PREFIX)$(BIN_PATH)
-	@ cp .$(BIN_PATH)/* $(BUILD)$(PREFIX)$(BIN_PATH)
+	@ chmod +x ${SOURCE}$(BIN_PATH)/*
+	@ cp ${SOURCE}$(BIN_PATH)/* $(BUILD)$(PREFIX)$(BIN_PATH)
 endif
+
 
 uninstall: test
 	@ echo

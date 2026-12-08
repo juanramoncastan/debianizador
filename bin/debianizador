@@ -1,540 +1,631 @@
 #!/bin/bash
 
-
 # debianizador 
-# Version: 1.7.0
+# Version: 2.0.0
 # Author: monon
 
+ERR_ARGS=1
+ERR_NOT_ROOT=2
+ERR_DIR=3
+ERR_CONTROL=4
+ERR_BUILD_FAILED=5
+ERR_OTHERS=6
 
-SCRIPT_NAME=$(basename ${0})
-CONTROL_FILE="/DEBIAN/control"
-WORKING_DIR=""
-BUILD_PREFIX=""
-BUILD_DEST_DIR=""
+yes_expr=$(locale yesexpr)
 
-EXIT=""
-GLOBAL_YES=""
-CLEAN=""
-REMOVE=""
+declare -A opts
+declare -a pos
 
-[[ -e ${HOME}/.bash_colors ]] && source ${HOME}/.bash_colors
+declare -A GLBL
+GLBL[script]="$0"
+GLBL[source]=""
+GLBL[destination]=""
+GLBL[controlfile]=""
+GLBL[pre_packagename]=""
+
+GLBL[package]=""
+GLBL[version]=""
+GLBL[architecture]=""
+
+lineup_one="\033[1A\r\033[0K\033[1A\r"
+lineup_add="\033[1A\r\033[0K"
 
 
-
+# Comprueba que el usuario no sea root
 function check_user()
 {
-    echo -e "User ${USER}"
-    if [[ ${UID} = "0" ]] ; then 
-        echo -e "Run \"debianizador\" script as normal user"
-        exit 2
-    fi
+  echo -e "User: ${USER}"
+  if [[ ${UID} = "0" ]] ; then 
+      echo -e "Run \"${GLBL[script]}\" script as normal user"
+      exit $ERR_NOT_ROOT
+  fi
+  echo
+  return 0
 }
 
 
-function set_working_directory()
+# Prueba si un directorio existe
+function check_dir()
 {
-    WORKING_DIR=${1}
-    if [[ -n "${WORKING_DIR}" ]] ; then
-        if [[ -d "${WORKING_DIR}" ]] ; then
-            echo -e "Working directory:\n${WORKING_DIR}"
-        fi
-    fi
+  local -n out="$1"
+  local dir="$2"
+  if [[ "$dir" = "" ]] || [[ ! -d "$dir"  ]] ; then
+      echo -e "\"$dir\" does not exist" > /dev/stderr
+      return $ERR_DIR
+  else
+      out=$(realpath --relative-base=$(pwd) "$dir")
+  fi
+  return 0
 }
 
 
-function check_sources()
+# Rutina pregunta binaria. Si o No
+# $1 es el texto a mostar
+# $2 es el valor por defecto. "yes" o "no"
+function ask_yes_not()
+{ 
+  local question="${1}"
+  local default="$2"
+  local answer
+  local yes=""
+  local no=""
+  local option="(y|n)"
+  if [[ "${default}" = "yes" ]] ; then
+    yes="*"
+    option="(Y|n)"
+  elif [[ "${default}" = "no" ]] ; then
+    no="*"
+    option="(y|N)"
+  fi
+
+  while true ; do
+      read -s -N 1 -p "${question}${option}: " input
+      echo
+      [[ "$input" =~ [yYsS]${yes} && ! "$input" =~ [nN]  ]] && break
+      [[ "$input" =~ [nN]${no} && ! "$input" =~ [yYsS] ]] && return 1
+      echo -e "${lineup_one}"
+  done
+  return 0
+}
+
+
+# Configura el directorio que contiene las fuentes. Directorios, Makefile, directorio DEBIAN, etc.
+function set_sources()
 {
-    
-    if [[ -e "${SOURCE_DIR}"  ]] ; then
-        cd ${SOURCE_DIR}
-        echo -e "Source directory:\n${SOURCE_DIR}"
-    else
-        echo -e "Directory does not exist"
-        echo -e "    ${SOURCE_DIR}"
-        exit 2
-    fi
+  local -n out="$1"
+  local src="$2"
+  local source
+
+  check_dir source "$src"
+  if [[ -z "$source" ]] ; then
+    echo "Warning! Directory is not set." > /dev/stderr
+    mssg_help
+    return $ERR_DIR
+  else
+    echo -n "Source: "
+    echo -e "${source}/"
+    out="$source"
+  fi
+  echo
+  return 0
 }
 
 
-function check_control_file()
+# Configura el directorio destino del arbol de construccion del paquete
+function set_destination()
 {
-    local input_read
-    echo -e "Checking control file"
-    if [[ ! -d "./DEBIAN" ]] ; then
-        echo -e "A \"DEBIAN\" folder with a control file is mandatory"
-        echo -ne "Do you want to create \"DEBIAN\" folder? [y/N]:"
-        input_read=''
-        read -sn1 input_read
-        echo
-        if [[ "${input_read}" =~ ^[Yy]$ ]] ; then
-            mkdir -p "./DEBIAN"
-        else
-            echo -e "Exiting"
-            exit 1
-        fi
-    fi
+  local -n out="$1"
+  local dest_dir="$2"
+  local pwdest
+  local destination
+  
+  if [[ -z "$dest_dir" ]] ; then
+    dest_dir="$(pwd)"
+    echo -e "Setting destination directory to PWD."
+  fi
+  
+  check_dir destination "$dest_dir" || return $ERR_DIR
+  
+  if [[ -z "$destination" ]] ; then
+    echo -e "Warning! Directory is not set." > /dev/stderr
+    return $ERR_DIR
+  else
+    compare_source_destination ${GLBL[source]} ${destination} || return $ERR_DIR
+    echo -n "Destination: "
+    echo -e "${destination}/"
+    out="$destination"
+  fi
+  echo
+  return 0
+}
 
-    ## Checking if control file is into /working_directory/debian folder
-    if [[ ! -e ".${CONTROL_FILE}" ]]  || [[ -z $(cat ".${CONTROL_FILE}") ]] ; then
-        echo
-        echo  -e "You must to create a control file"
-        echo -ne "Do you want to create a \"control\" file? [y/N]:"
-        input_read=''
-        read -sn1 input_read
-        echo
-        if [[ "${input_read}" =~ ^[Yy]$ ]] ; then
-            create_control_file
-        else
-            echo -e "Exiting"
-            exit 1
-        fi
-    else  ## If control file exists it will be formated
-        echo
-        # Formating control file
-        (sed -i -e "/^[[:space:]]*$/d" \
-        -e "/Description:/,/^$/ {s# *\([[:alnum:]]\+\)# \1#}" \
-        -e "s/^ *\(Package:\) *\([[:alnum:]]*\)/\1 \2/" \
-        -e "s/^ *\(Version:\) *\([[:alnum:]]*\)/\1 \2/" \
-        -e "s/^ *\(Section:\) *\([[:alnum:]]*\)/\1 \2/" \
-        -e "s/^ *\(Priority:\) *\([[:alnum:]]*\)/\1 \2/"  \
-        -e "s/^ *\(Architecture:\) *\([[:alnum:]]*\)/\1 \2/" \
-        -e "s/^ *\(Depends:\) *\([[:alnum:]]*\)/\1 \2/" \
-        -e "s/^ *\([[:alnum:]]\+:\) *\([[:alnum:]]*\)/\1 \2/" \
-        -e '$a\' .${CONTROL_FILE} \
-        && ( [[ -s ".${CONTROL_FILE}"  ]] && echo -e "Formating \"control\" file")) \
-        || (echo -e "Error formating \"control\" file" && exit 1)
-    fi
+# Comprueba que el directorio destino no sea, o este en, "Source"
+function compare_source_destination()
+{
+  local src="$1"
+  local dst="$2"
+  
+  if [[ "${dst}" =~ "${src}" ]]  ; then
+      echo "Warning!! Destination directory can not be inside the source dirtectory." > /dev/stderr
+      mssg_help
+      return $ERR_DIR
+  fi
+}
+
+function check_debian_control()
+{
+  local dir="$1"
+  
+  if [[ ! -e "${dir}" ]] ; then
+      echo -e "Missing \"${dir}\"" > /dev/stderr
+      ask_yes_not "Do you want to create it? " "yes" && create_control_file || return $ERR_OTHERS
+  fi
+  echo
+  return 0
 }
 
 
+# Escribe un "control" basico y sin valores. A excepcion de "Package:"
 function create_control_file()
 {
-    local package_name=$(basename "${SOURCE_DIR}")
-    touch ".${CONTROL_FILE}"
-    chmod 664 ".${CONTROL_FILE}"
-    echo -e "Package: ${package_name}" >> .${CONTROL_FILE}
-    echo -e "Version: (i.e. 1.0-1)" >> .${CONTROL_FILE}
-    echo -e "Section: (admin|..|devel|games|sound|...)"  >> .${CONTROL_FILE}
-    echo -e "Priority: (required|important|standart|optional|extra)" >> .${CONTROL_FILE}
-    echo -e "Architecture: (all|i386|amd64|...)" >> .${CONTROL_FILE}
-    echo -e "Depends: (foo (>= 1.5.0), bar | baz, qux)" >> .${CONTROL_FILE}
-    echo -e "Maintainer: Juan Ramon Castan" >> .${CONTROL_FILE}
-    echo -e "Description: (empty line finish)" >> .${CONTROL_FILE}
-    echo
-    autoedit_control_file
+  local package_name="${1:-$(basename ${GLBL[pre_packagename]})}"
+  local control_file="${GLBL[controlfile]}"
+
+  mkdir -p "${GLBL[source]}/DEBIAN" 
+  
+  [[ ! -e "" ]] && touch "${control_file}" && echo -e "Creando \"${control_file}\"" 
+  chmod 664 "${control_file}"
+  
+  (
+  echo -e "Package: ${package_name}"
+  echo -e "Source: "
+  echo -e "Version: *" # 1.0 2.3-debian ...
+  echo -e "Section: *" # admin devel games sound ...
+  echo -e "Priority: *" #required important standart optional extra ...
+  echo -e "Architecture: *" # all, i386, amd64 ...
+  echo -e "Pre-Depends: "
+  echo -e "Depends: " # foo(>= 1.5.0), bar|baz, qux, ...
+  echo -e "Recommends: "
+  echo -e "Suggests: "
+  echo -e "Enhances: "
+  echo -e "Conflicts: "
+  echo -e "Breaks: "
+  echo -e "Replaces: "
+  echo -e "Provides: "
+  echo -e "Installed-Size: "
+  echo -e "Maintainer: *" # user@domain.mail
+  echo -e "Homepage: "
+  echo -e "Description: *" # Short description. Next lines are long description
+  ) > "${control_file}"
+  return 0
+}
+
+# Valor obligatorio. Llamado desde format_controlfile()
+function pass_notempty()
+{
+  local section="$1"
+  local value="$2"
+  [[ "${section}" =~ (Package|Version|Section|Priority|Architecture|Maintainer|Description) \
+  && -z "${value}" ]] && return 1
+  return 0
+}
+
+# Valor con palabra unica. Llamado desde format_controlfile()
+function pass_oneword()
+{
+  local section="$1"
+  local value="$2"
+  [[ "${section}" =~ (Package|Version|Section|Priority|Architecture|Maintainer) \
+  && $(echo -e "${value}" | wc -w) -gt 1 ]] && return 1
+  return 0
+}
+# Valor en minuscula. Llamado desde format_controlfile()
+function pass_lowcase()
+{
+  local section="$1"
+  local value="$2"
+  [[ "${section}" =~ ^(Package|Section|Priority|Architecture)$ \
+  && -n $(echo ${value} | sed -e "/.*[A-Z].*/!d") ]] && return 1
+  return 0
+}
+
+# Valor con digito al comienzo. Llamado desde format_controlfile()
+function pass_digit()
+{
+  local section="$1"
+  local value="$2"
+  [[ "${section}" = "Version" && ! "${value}" =~ ^[[:digit:]].* ]] && return 1
+  return 0
 }
 
 
-function autoedit_control_file()   
+# Pregunta por la eliminacion de un campo si su valor esta vacio.
+function delete_section()
 {
-    local warning
-    local section
-    local delete_lines
-    local section_key
-    local section_val
-    local input_read
-    warning=""
-    input_read=""
-    section="Package"
-    section_key=$(sed -e "/^${section}:.*/!d" -e "s|\(^${section}:\)\(.*\)|\1|"   .${CONTROL_FILE})
-    section_val=$(sed -e "/^${section}:.*/!d" -e "s|\(^${section}: *\)\(.*\)|\2|"   .${CONTROL_FILE})
-    while : ; do read -r -e -i "${section_val}${warning}" -p "${section_key} >> " \
-            input_read ; warning="${warning}!" \
-            ; [[ -z $(echo -e "${input_read}" | sed -e "/[^a-zA-Z0-9-]/d") ]] || break ; done
-    sed -i -e "s/\(^${section}:\)\( *\)\(.*\)/\1 ${input_read}/" .${CONTROL_FILE}
-
-    warning=""
-    input_read=""
-    section="Version"
-    section_key=$(sed -e "/^${section}:.*/!d" -e "s|\(^${section}:\)\(.*\)|\1|"   .${CONTROL_FILE})
-    section_val=$(sed -e "/^${section}:.*/!d" -e "s|\(^${section}: *\)\(.*\)|\2|"   .${CONTROL_FILE})
-    while : ; do read -r -e -i "${section_val}${warning}" -p "${section_key} >> " \
-            input_read ; warning="${warning}!" \
-            ; [[ -z "${input_read}" ]] \
-            || [[ ! "${input_read}" =~ ^[0-9]+\.[0-9]+([.]+[0-9]+)?([-]+.+)?$ ]] || break ; done
-    sed -i -e "s/\(^${section}:\)\( *\)\(.*\)/\1 ${input_read}/" .${CONTROL_FILE}
-
-    warning=""
-    input_read=""
-    section="Section"
-    section_key=$(sed -e "/^${section}:.*/!d" -e "s|\(^${section}:\)\(.*\)|\1|"   .${CONTROL_FILE})
-    section_val=$(sed -e "/^${section}:.*/!d" -e "s|\(^${section}: *\)\(.*\)|\2|"   .${CONTROL_FILE})
-    while : ; do read -r -e -i "${section_val}${warning}" -p "${section_key} >> " \
-            input_read ; warning="${warning}!" ; [[ -z "${input_read}" ]] || break ; done
-    sed -i -e "s/\(^${section}:\)\( *\)\(.*\)/\1 ${input_read}/" .${CONTROL_FILE} 
-
-    warning=""
-    input_read=""
-    section="Priority"
-    section_key=$(sed -e "/^${section}:.*/!d" -e "s|\(^${section}:\)\(.*\)|\1|"   .${CONTROL_FILE})
-    section_val=$(sed -e "/^${section}:.*/!d" -e "s|\(^${section}: *\)\(.*\)|\2|"   .${CONTROL_FILE})
-    while : ; do read -r -e -i "${section_val}${warning}" -p "${section_key} >> " \
-            input_read ; warning="${warning}!" ; [[ -z "${input_read}" ]] || break ;  done
-    sed -i -e "s/\(^${section}:\)\( *\)\(.*\)/\1 ${input_read}/" .${CONTROL_FILE}
-
-    warning=""
-    input_read=""
-    section="Architecture"
-    section_key=$(sed -e "/^${section}:.*/!d" -e "s|\(^${section}:\)\(.*\)|\1|"   .${CONTROL_FILE})
-    section_val=$(sed -e "/^${section}:.*/!d" -e "s|\(^${section}: *\)\(.*\)|\2|"   .${CONTROL_FILE})
-    while : ; do read -r -e -i "${section_val}${warning}" -p "${section_key} >> " \
-            input_read ; warning="${warning}!" \
-            ; [[ -z "${input_read}" ]] || break ; done
-    sed -i -e "s/\(^${section}:\)\( *\)\(.*\)/\1 ${input_read}/" .${CONTROL_FILE}
-
-    warning=""
-    input_read=""
-    section="Depends"
-    section_key=$(sed -e "/^${section}:.*/!d" -e "s|\(^${section}:\)\(.*\)|\1|"   .${CONTROL_FILE})
-    section_val=$(sed -e "/^${section}:.*/!d" -e "s|\(^${section}: *\)\(.*\)|\2|"   .${CONTROL_FILE})
-    read -r -e -i "${section_val}" -p "${section_key} >> " input_read 
-    sed -i -e "s/\(^${section}:\)\( *\)\(.*\)/\1 ${input_read}/" .${CONTROL_FILE}
-
-    warning=""
-    input_read=""
-    section="Maintainer"
-    section_key=$(sed -e "/^${section}:.*/!d" -e "s|\(^${section}:\)\(.*\)|\1|"   .${CONTROL_FILE})
-    section_val=$(sed -e "/^${section}:.*/!d" -e "s|\(^${section}: *\)\(.*\)|\2|"   .${CONTROL_FILE})
-    read -r -e -i "${section_val}" -p "${section_key} >> " input_read 
-    sed -i -e "s/\(^${section}:\)\( *\)\(.*\)/\1 ${input_read}/" .${CONTROL_FILE}
-
-    warning=""
-    input_read=""
-    section="Description"
-    OLDIFS=${IFS}
-    IFS=$'\n'
-    for ln in $( sed -ne "/^${section}:/,/^$/p" .${CONTROL_FILE} ) ; do
-        if [[ -n $(echo -e "${ln}" | sed -e "/^${section}:.*/!d") ]] ; then
-            section_key=$(echo -e "${ln}" \
-                | sed -e "/^${section}:.*/!d" -e "s|\(^${section}:\)\(.*\)|\1|" )
-            section_val=$(echo -e "${ln}" \
-                | sed -e "/^${section}:.*/!d" -e "s|\(^${section}: *\)\(.*\)|\2|" )
-        else
-            section_key=""
-            section_val=$(echo -e "${ln}" |  sed -e "s|\(.*$\)|\1|")
-        fi
-        section_val=$(echo -e "${section_val}" | sed -e "s|^ *\(.\+\)|\1|" )
+  if ask_yes_not "Delete \"${section}\" section? " "no" ; then
+    echo -e "${lineup_one}"
+    sed -i -e "/^${section}:.*$/d"  ${GLBL[controlfile]}
+  else
+    echo -e "${lineup_one}"
+    echo -e "  ${section}: "
+  fi
+  
+}
 
 
-        if [[ -n $delete_lines ]] ; then
-                input_read=""
-        else
-            read -r -e -i "${section_val}" -p "${section_key} >> " input_read 
-            input_read=$(echo -e "$input_read" | sed -e "s|^ *||g"  )
-        fi
+# Itera sobre los campos de "control" formatenado sus vaslores
+function format_controlfile()
+{
+  local section
+  local value
+  local old_value
+  local lineup_total=""
+  local old_ifs=${IFS}
+  
+  echo -e "Formating \"control\" file."
+  echo
+  # Elimina lineas vacias o solo con espacios.
+  sed -i '/^[[:space:]]*$/d' ${GLBL[controlfile]}
+  
+  # Deja un dolo salto de linea como final.
+  sed -i -e :a -e  '/^\n*$/{$d;N;ba' -e '}' -e '$a\' ${GLBL[controlfile]} 
+  
+  # Itera los campos de "control".
+  IFS=$'\n'
+  for line in $(cat ${GLBL[controlfile]}) ; do
+    section="$(echo ${line} | awk -F ":" '{print $1}')"
+    value="$(echo ${line} |  awk -F ":" '{print $2}')"
+    format_spaces section ${section}
+    format_spaces value ${value}
+    [[ ${value} = "*" ]] && value=""
+    old_value=""
 
-        if [[ -n "${input_read}" ]] ; then
-            sed -i -e "s|\(^${section_key}\)\( *\)\(${section_val}\)|\1 ${input_read}|" .${CONTROL_FILE} 
-        else
-            sed -i -e "/^.*${section_val}$/d" .${CONTROL_FILE}
-            delete_lines="y"
-        fi
+    read_fields val "  ${section}:" "${value}" && value=$val
+    echo -e ${lineup_one}
+    
+    # Campos que deben valor obligatorio, una sola palabra, ir en minuscula o tener un digito.
+    # Package, Version, Section, Priority, Architecture, Maintainer, Description.
+    while ! pass_notempty "${section}" "${value}" || ! pass_oneword "${section}" "${value}"  \
+    || ! pass_lowcase "${section}" "${value}" || ! pass_digit "${section}" "${value}"
+    do
+      lineup_total=""
+
+      # Valor obligatorio.
+      if ! pass_notempty "${section}" "${value}"
+      then
+        echo -e "Field \"${section}\" can not be empty!"
+        lineup_total="${lineup_total}${lineup_add}"
+      fi
+      
+      # Valor con palabra unica.
+      if ! pass_oneword "${section}" "${value}"
+      then
+        echo -e "Field \"${section}\" must be just one word!"
+        lineup_total="${lineup_total}${lineup_add}"
+      fi
+      
+      # Valor en minuscula. 
+      if ! pass_lowcase "${section}" "${value}"
+      then
+        old_value=${value}
+        value=$(echo -e "${value}" | tr "[:upper:]" "[:lower:]")  # Opcional: value="${value,,}" versiones actuales de bash en linux/gnu
+        echo -e "Applying lowcase to \"${section}\": \"${old_value}\""
+        lineup_total="${lineup_total}${lineup_add}"
+      fi
+      
+      # Valor con digito al comienzo.
+      if ! pass_digit "${section}" "${value}"
+      then
+        echo -e "Section \"${section}\" must begin with number!"
+        lineup_total="${lineup_total}${lineup_add}"
+      fi
+      read_fields val "  ${section}:" "${value}" && value=$val
+      echo -e "${lineup_total}${lineup_one}"
     done
-    if [[ -z "$delete_lines" ]] ; then
-        while : ; do
-            read -r -e -p " >> " input_read
-            input_read=$(echo ${input_read} | sed -e "s|^ *||"  )
-            echo -e " ${input_read}" >> .${CONTROL_FILE}
-            [[ -n "${input_read}" ]] || break
-        done
+
+    # Campos con que deben ser formateados con comas ", " y espacios especiales.
+    # p.e. Depends, Recommends, Breaks, etc.
+    if [[ "${section}" =~ (Depends|Recommends|Suggests|Enhances|Conflicts|Replaces|Pre-Depends|Breaks|Provides) ]]
+    then
+      value=$(normalize_deps ${value})
     fi
-    IFS=$OLDIFS
-    echo
-    #read_control_file 
-    #edit_file .${CONTROL_FILE}
+    
+    format_spaces value ${value}
+    
+    # Si el valor es nulo elimina el campo.
+    # Si el valor existe lo escribe en "control".
+    [[ -z "${value}" ]] && delete_section \
+    || sed -i -e "s/^${section}:.*$/${section}: ${value}/"  ${GLBL[controlfile]}
+    
+    # Sube una linea y muestra el value obtenido tras formatear
+    [[ -n ${value} ]] && echo -e "  ${section}: ${value}" || echo -e "\033[1A\r"
+    
+    [[ ${section} = "Description"  ]] && break
+  done
+  
+  # Descripcion larga de "Description" existente.
+  if [[ ${section} = "Description"  ]]  ; then
+    for line in $(sed  -e  '/^Description:/,/^$/!d' -e "/^Description:/d"  ${GLBL[controlfile]}) ; do
+      format_spaces value ${line}
+      format_spaces value ${value}
+      read_fields val "  " "${value}" && value=$val
+      echo -e ${lineup_one}
+      [[ -z ${value} ]] && sed -i -e "/${line}/d" ${GLBL[controlfile]} \
+      || sed -i -e "s/${line}/ ${value}/g"  ${GLBL[controlfile]} \
+      && [[ -n ${value} ]] && echo -e "   ${value}"
+    done
+    
+    sed -i '/^[[:space:]]*$/d' ${GLBL[controlfile]}
+    sed -i -e :a -e  '/^\n*$/{$d;N;ba' -e '}' -e '$a\' ${GLBL[controlfile]}
+
+    # Añadir nuevas lineas a "Description"
+    while true ; do
+      value=""
+      read_fields val "add:" "${value}" && value=$val
+      echo -e ${lineup_one} && echo -e "   ${value}"
+      format_spaces value ${value}
+      [[ -z ${value} ]] && break
+      echo -e " ${value}" >> ${GLBL[controlfile]}
+    done
+  fi
+  
+  IFS=${old_ifs}
+  
+  echo -e "Formatting done!"
+  echo
+  return 0
 }
 
 
-function read_control_file()
+# Pide intruducir valores en los campos.
+# Llamado desde format_controlfile() 
+function read_fields()
 {
-    check_control_file
-
-    # Taking vars from control file
-    PACKAGE=$(sed -e '/^Package/!d' -e 's/Package:[[:space:]]\+\([[:alnum:]]\+\)\.*/\1/' \
-            -e "s/[[:space:]]\+//g" .${CONTROL_FILE})
-    VERSION=$(sed -e '/^Version/!d' -e 's/Version:[[:space:]]\+\([[:alnum:]]\+.*\)/\1/' \
-            -e "s/[[:space:]]\+//g" .${CONTROL_FILE})
-    ARCH=$(sed -e '/^Architecture/!d' -e 's/Architecture:[[:space:]]\+\([[:alnum:]]\+\)/\1/' \
-            -e "s/[[:space:]]\+//g" .${CONTROL_FILE})
-            BUILD_DEST_DIR="${PACKAGE}_${VERSION}_${ARCH}"
-
-    BUILD_PREFIX="/${BUILD_DEST_DIR}"
-
-    echo -e "********** control file *************"
-    echo 
-    cat .${CONTROL_FILE}
-    echo 
-    echo -e "*************************************"
-    echo
-    echo -e "Debian package root directory:"
-    echo -e "    ./$(basename ${BUILD_PREFIX})"
-    echo
+  local -n out=$1
+  local section=$2
+  local value=$3
+  
+  read -e -p "${section} " -i "${value}" value
+  out=${value}
+  return 0
 }
 
 
-function edit_file()
+# Elimina espacios al principio y final e innecesarios entre palabras.
+function format_spaces()
 {
-    local file="$1"
-    local input_read=''
-    #echo -ne "Do you want to edit \"$file\" file (a/e/N)?"
-
-    local default_editor=$(realpath /usr/bin/editor | xargs basename  )
-    echo -e "Do you want to edit \"$file\" file?"
-    echo -ne "[autoedit(a), ${default_editor}(e), not(N)]:"
-
-    read -sn1 input_read
-    echo
-    case $input_read in
-        [Aa])
-            autoedit_control_file
-            read_control_file && edit_file ${file}
-            ;;
-        [Ee])
-            nano "${file}"
-            read_control_file && edit_file ${file}
-            ;;
-        *)
-            echo -e "Skiping edit $file file "
-            ;;
-    esac
-    echo
+  local -n out=$1
+  local in=$2
+  
+  output=$(echo -e "${in}" | sed -e "s/^[[:space:]]\+//g" -e "s/[[:space:]]\+$//g" -e "s/[[:space:]]\+/ /g" )
+  out=${output}
 }
 
 
+# Normaliza los campos de "control" que requieren espacios determinados.
+# Coma y espacio ", " entre valores. p.e. "Derpends: foo (>= 1.1), bar, baz (>> 3.2), qux".
+function normalize_deps()
+{
+  local in="$1"
+  in=$(echo -e ${in} | sed -e "s/[[:space:]]*\,[[:space:]]*/\, /g")
+  in=$(echo -e ${in} | sed -e "s/\(\,[[:space:]]*\)\+/\, /g")
+  in=$(echo -e ${in} | sed -e "s/>[[:space:]]*/> /g")
+  in=$(echo -e ${in} | sed -e "s/>[[:space:]]*=/>= /g")
+  in=$(echo -e ${in} | sed -e "s/>[[:space:]]*>/>> /g")
+  in=$(echo -e ${in} | sed -e "s/<[[:space:]]*/< /g")
+  in=$(echo -e ${in} | sed -e "s/<[[:space:]]*=/<= /g")
+  in=$(echo -e ${in} | sed -e "s/<[[:space:]]*</<< /g")
+  in=$(echo -e ${in} | sed -e "s/[[:space:]]*([[:space:]]*/ (/g")
+  in=$(echo -e ${in} | sed -e "s/[[:space:]]*)[[:space:]]*/)/g")
+  in=$(echo -e ${in} | sed -e "s/,[[:space:]]*$//")
+  in=$(echo -e ${in} | sed -e "s/^[[:space:]]*,//")
+  echo $in
+}
+
+
+# Propone editar "control"
+function edit_controlfile()
+{
+  local file="$1"
+  local rtnd=0
+  ask_yes_not "Do you want to edit \"control\" file? " "yes"
+  rtnd=$?
+  [[ $rtnd -eq 0 ]] && editor "${file}"
+  echo
+  return $rtnd
+}
+
+
+# Extrae el valor de un campo de "control"
+function get_field()
+{
+  local -n value="$1"
+  local field="$2"
+  local file="$3"
+  
+  format_spaces value $( awk -v field="$field" -F ":" ' $1 == field {print $2}'  "$file")
+  [[ -z ${value} ]] &&  echo "Valor vacio en \"${field}\"" && exit $ERR_CONTROL
+  return 0
+}
+
+
+# Asigna nombre del paquete
+function set_packagename()
+{
+  local -n packagename="$1"
+  local package="$2"
+  local version="$3"
+  local architecture="$4"
+
+  packagename="${package}_${version}_${architecture}" 
+  
+  echo -e "Packagename: ${packagename}"
+  echo
+  return 0
+}
+
+
+# Cambiar "Version" en los archivos dentro de las fuentes
 function change_version()
 {
-    ## Change version of files than have the next format inside:
-    ## Version: X.X[.X][-something]
-    ## With or without # initial comment character
-    ## Usually:
-    ##         "control" file	
-    ##         "README" file
-    ##         "Makefile"
-
-    local warning=""
-    VERSION=$(sed -e '/^Version/!d' -e 's/Version:[[:space:]]\+\([[:alnum:]]\+.*\)/\1/' \
-                -e "s/[[:space:]]\+//g" .${CONTROL_FILE})
-    while [[ -z ${VERSION} ]] || [[ ! ${VERSION} =~ ^[0-9]+\.[0-9]+([.]+[0-9]+)?([-]+.+)?$ ]]  ; do
-        echo -e "Please, set version${warning}"
-        new_version=''
-        sed "/^Version:.*/!d" .${CONTROL_FILE}
-        read -p ">> " new_version ; warning="${warning}!!"
-        sed -i -e "s/\(^Version:\)\( *\)\(.*\)/\1 ${new_version}/" .${CONTROL_FILE}
-        VERSION=$(sed -e '/^Version/!d' -e 's/Version:[[:space:]]\+\([[:alnum:]]\+.*\)/\1/' \
-                -e "s/[[:space:]]\+//g" .${CONTROL_FILE})
-    done
-
-    local files_w_version=$(find -L . -type f -not -name "control" \( -exec grep -l -e "^#\{0,1\}[[:space:]]*Version:[[:space:]]\+[[:digit:]]\+.*" {} \; \) )
-    echo -e "Changing the next files to \"Version: ${VERSION}\""
-    for file in ${files_w_version} ; do
-        echo -ne "from $(sed -e "/Version:[[:space:]]\+[[:digit:]]\+.*/!d" -e "s/^#* *\(Version:.*\)$/\1/" ${file})"
-        sed  -i -e "s|\(Version:[[:space:]]\+\)\([[:digit:]]\+.*\)|\1${VERSION}|g" ${file}
-        echo -e " to  $(sed -e "/Version:[[:space:]]\+[[:digit:]]\+.*/!d" -e "s/^#* *\(Version:.*\)$/\1/" ${file})\n    ${file}"
-    done
-
+  local files_w_version
+  
+  echo -e "Changing the next files to \"Version: ${GLBL[version]}\""
+  
+  files_w_version=$(find -L ${GLBL[source]} -type f -not -name "control" \( -exec grep -l -e "^#\{0,2\}[[:space:]]*Version:.*$" {} \; \) )
+  for file in ${files_w_version} ; do
+    sed -i -e "s/\(^#\{0,2\}[[:space:]]*Version:\)\(.*\)$/\1 ${GLBL[version]}/" "$file" 
+    echo -e "  ./$(realpath --relative-base=$(pwd) ${file})"
+  done
+  echo
+  return 0
 }
 
 
-function prepare_building()
-{
-    local input_read=${1}
-    local mssg=$( cat << EOF
-Do you want to PREPARE the debian package root directori:
-\t.${BUILD_PREFIX}  ? [y/N]:
-EOF
-)
-    echo
-    if [[ ! "${input_read}" ]] ; then
-        echo -ne "${mssg}"
-        read -sn1 input_read
-        echo
-    fi
-    echo
-    if [[ "$input_read" =~ ^[Yy]$ ]] ; then
-        echo -e "Preparing files tree to build the package"
-        
-        prepare_make
-        prepare_DEBIAN
-    
-    else
-        echo -e "Exiting"
-        exit 0
-    fi
-    echo
+# Prepara el arbol de directorios del paquete
+function prepare_package()
+{ 
+  local absolute_destination="$(realpath ${GLBL[destination]})"
+  ask_yes_not "Do you want to prepare package tree directory? " || return $ERR_OTHERS
+  
+  # Make
+  [[ -d "${GLBL[destination]}/${GLBL[packagename]}" ]] \
+  && ask_yes_not "Package tree directory exists. Do you want to remove it? " "yes" \
+  && rm -fR "${GLBL[destination]}/${GLBL[packagename]}"
+  make -C "${GLBL[source]}" BUILD="${absolute_destination}/${GLBL[packagename]}" install
+  echo
+  for exec_file in $(ls -1 "${GLBL[source]}/DEBIAN/") ; do
+    [[ "${exec_file}" != "control" ]] && chmod 755 $(realpath --relative-base=$(pwd) "${GLBL[source]}/DEBIAN/${exec_file}") \
+    && echo "Changing permisions of ./DEBIAN/$(basename ${exec_file})"
+  done
+  
+  # DEBIAN
+  
+  [[ -d "${GLBL[destination]}/${GLBL[packagename]}/DEBIAN" ]] \
+  && rm -fR "${GLBL[destination]}/${GLBL[packagename]}/DEBIAN"
+  
+  [[ -d "${GLBL[destination]}/${GLBL[packagename]}" ]] \
+  && cp -R "${GLBL[source]}/DEBIAN" "${GLBL[destination]}/${GLBL[packagename]}" \
+  && echo -e "Copying \"./DEBIAN\" directory"
+  echo
+  return 0
 }
 
-function prepare_make () {
-    ## Makefile
-    echo -e "Preparing make:\n${PWD}"
-    echo
-    if [[ -e ./Makefile ]]; then
-        make  "BUILD=${WORKING_DIR}${BUILD_PREFIX}" install
-    else
-        echo -e "Error: Makefile does not exist"
-        exit 1 
-    fi
-}
 
-function prepare_DEBIAN () {
-    ## DEBIAN files
-    echo -e "Preparing DEBIAN ${PWD}"
-    [[ -e ./DEBIAN/preinst ]] && chmod 755 ./DEBIAN/preinst
-    [[ -e ./DEBIAN/prerm ]] && chmod 755 ./DEBIAN/prerm
-    [[ -e ./DEBIAN/postinst ]] && chmod 755 ./DEBIAN/postinst
-    [[ -e ./DEBIAN/postrm ]] && chmod 755 ./DEBIAN/postrm
-    cp -R ./DEBIAN ${WORKING_DIR}${BUILD_PREFIX}
-    echo "Done..."
-}
-
+# Construyr paquete
 function build_package()
 {
-    local input_read=${1}
-    echo
-    if [[ ! "${input_read}" ]] ; then
-        echo -e "Do you want to BUILD"
-        echo -ne "the package ${BUILD_DEST_DIR}.deb? [y/N]:"
-        read -sn1 input_read
-        echo
-    fi
-
-    if [[ $input_read =~ ^[Yy]$ ]] ; then
-        echo
-        cd "${WORKING_DIR}"
-        echo -e "Building the package"
-        echo -e "    ${BUILD_DEST_DIR}.deb"
-        fakeroot dpkg-deb --build "${BUILD_DEST_DIR}" \
-                    || (echo -e "Error building package" && exit 1)
-    else
-        echo -e "Exiting"
-        exit 0
-    fi
-    echo
+  ask_yes_not "Do you want to build package? " || return $ERR_OTHERS
+  
+  echo -e "Building the package"
+  echo -e "  ${GLBL[packagename]}.deb"
+  
+  fakeroot dpkg-deb --build "${GLBL[destination]}/${GLBL[packagename]}" \
+  && echo -e "\nDone!" || (echo -e "Error building package" && exit 1)
+  echo
+  return 0
 }
 
 
-function remove()
-{
-    cd "${WORKING_DIR}"
-    echo -e "Removing  debian package root directory and .deb package"
-    read_control_file  > /dev/null
-    ( [[ -d ./${BUILD_DEST_DIR} ]] && rm -fR "./${BUILD_DEST_DIR}" \
-        && echo -e "    Removing ${BUILD_DEST_DIR} directory" ) \
-        || echo -e "./${BUILD_DEST_DIR} does not exist"
-    ( [[ -e ./${BUILD_DEST_DIR}.deb ]] && rm "./${BUILD_DEST_DIR}.deb" \
-        && echo -e "    Removing ${BUILD_DEST_DIR}.deb package" ) \
-        || echo -e "./${BUILD_DEST_DIR}.deb does not exist"
-}
-
-
-function clean()
-{
-    clean_target=$(make -npq : 2> /dev/null \
-                | awk -v RS= -F: '$1 ~ /^[^#%.]+$/ { print $1 }' | grep clean)
-
-    if [[ -n "${clean_target}" ]] ; then
-        make  "BUILD=${WORKING_DIR}${BUILD_PREFIX}" clean
-    else
-        echo -e "No existe el objetivo \"clean\" en este Makefile"
-    fi
-}
-
-
-
+# Mensaje de error
 function mssg_help()
 {
-   ( cat <<EOF
-Description: $(basename $0) builds a .deb package from sources.
+  ( cat <<EOF
 
-Usage:
-  $(basename $0) [-h] [-y] [-c -r -d] <SOURCE_DIRECTORY> 
-
-<SOURCE_DIRECTORY>
-        Containing sources, make file and DEBIAN folder.
-
-        Package will be created at the current working directory.
-
-Options:
-  -h  Shows this message.
-  -y  It assume YES for all questions: prepare, build and install.
-  -c  Execute clean from sources Makefile .
-  -r  Removes the tree root directories of DEB package.
-
-A source directory is mandatory and a "Makefile" that
-recreates the files tree in the package root directory.
-
-A "debian" directory is necessary, with a "control" file
-and optionally postinst, postrm, etc files, which content
-will be copied to "DEBIAN" folder in the package root
-directory named "Package_Version_Architecture" obtained
-from "control" file.
-
-The deb package will be named as package root directory 
-with .deb extension:
-  Package_Version_Architecture.deb
+  Description: $(basename $0) builds a .deb package from sources.
+  Usage:
+      $(basename $0) [-h] [-y ] -s <SOURCE_DIRECTORY> [-c -r -d <DESTINATION_DIRECTORY>]
 
 EOF
 )
 }
 
-OPTIONS=$(getopt  -o "hycr" -n "${SCRIPT_NAME}" -- "$@")
 
-if [ $? != 0 ] ; then
-  exit 1 ;
-fi
+# Iteracion de los argumentos pasados al script
+function parse_args() {
+  local -n out_opts="$1"   # array asociativo con flags
+  local -n out_pos="$2"    # array con argumentos posicionales
+  shift 2
+  local inner_opts
+  inner_opts=$(getopt -o "hs:d:" -n "$0" -- "$@") || {
+    echo "Error en los argumentos" >&2
+    return $ERR_ARGS
+  }
 
-eval set -- "$OPTIONS"
+  # Reconstruye "$@" dentro de la función con las opciones normalizadas
+  eval set -- "$inner_opts"
 
-while true ; do 
-    case $1 in 
-        -y)
-            GLOBAL_YES="y"
-            shift
-            ;;
-        -h)
-            mssg_help
-            shift
-            exit 0
-            ;;
-        -r)
-            REMOVE="Y"
-            EXIT="exit 0"
-            shift
-            ;;
-        -c)
-            CLEAN="Y"
-            EXIT="exit 0"
-            shift
-            ;;
-        --)
-            check_user ; shift
-            set_working_directory ${PWD}
-            if [[ -n $1 ]] ; then
-                SOURCE_DIR=$(realpath --relative-to="./" ${1})
-                shift
-            else
-                mssg_help
-                exit 1
-            fi
-            
+  # Valores por defecto
+  out_opts[help]=false
+  out_opts[yes]=false
+  out_opts[clean]=false
+  out_opts[remove]=false
+  out_opts[source]=""
+  out_opts[destination]=""
+  out_pos=()
 
-            [[ -n "${REMOVE}" ]] && remove
-            [[ -n "${CLEAN}" ]] && clean
-            ${EXIT}
-            check_sources
-            read_control_file && edit_file .${CONTROL_FILE}
-            change_version
-            prepare_building 
-            build_package 
-
-            echo
-            break
-            ;;
-        *)
-            shift
-            exit 1
-            ;;
+  while true; do
+    case "$1" in
+      -h|--help)
+        out_opts[help]=true
+        shift
+        ;;
+      -s|--source)
+        out_opts[source]="$2"
+        shift 2
+        ;;
+      -d|--destination)
+        out_opts[destination]="$2"
+        shift 2
+        ;;
+      --)
+        shift
+        out_pos=("$@")
+        main
+        #echo "Positional: ${out_pos[@]}"
+        break
+        ;;
+      *)
+        echo "Unknown option: $1" >&2
+        return $ERR_ARGS
+        ;;
     esac
-done
+  done
+  return 0
+}
 
-exit 0
+
+# Funcion principal desde la que llamamos al resto de funciones
+function main()
+{
+  local counter=0
+  local rtnd
+  [[ ${opts[help]} = "true" ]] && mssg_help && exit 0 
+  
+  check_user
+  
+  set_sources GLBL[source] "${opts[source]}" || exit $ERR_DIR
+  set_destination GLBL[destination] "${opts[destination]}" || exit $ERR_DIR
+  GLBL[controlfile]="${GLBL[source]}/DEBIAN/control"
+  GLBL[pre_packagename]=$(basename "${GLBL[source]}")
+  
+  check_debian_control "${GLBL[controlfile]}"
+  while true ; do
+    edit_controlfile "${GLBL[controlfile]}" && counter=0
+    [[ $counter -gt 0 ]] && break
+    format_controlfile && counter=$(($counter + 1))
+  done
+  
+  get_field GLBL[package] "Package" "${GLBL[controlfile]}"
+  get_field GLBL[version] "Version" "${GLBL[controlfile]}"
+  get_field GLBL[architecture] "Architecture" "${GLBL[controlfile]}"
+  set_packagename GLBL[packagename] ${GLBL[package]} ${GLBL[version]} ${GLBL[architecture]}
+  change_version
+  
+  prepare_package && build_package
+  
+}
+
+parse_args opts pos "$@" || exit $ERR_ARGS
+
 

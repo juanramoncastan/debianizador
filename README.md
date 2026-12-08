@@ -1,7 +1,7 @@
 # Debianizador
 ----------------------------------------------------------------------
 debianizador
-Version: 1.7.0
+Version: 2.0.0
 ----------------------------------------------------------------------
 
 Un script para crear paqutes .deb de forma sencilla

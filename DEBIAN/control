@@ -1,8 +1,7 @@
 Package: debianizador
-Version: 1.7.0
-Section: admin
+Version: 2.0.0
+Section: devel
 Priority: optional
 Architecture: all
-Depends: 
-Maintainer: Juan Ramon Castan
-Description: Easy and useful Debian Package creator
+Maintainer: juanramoncastan@yahoo.es
+Description: Easiest way to create Debian packages.
